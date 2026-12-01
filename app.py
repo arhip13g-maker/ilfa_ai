@@ -7,7 +7,7 @@ from dash import Dash, Input, Output, dash_table, dcc, html
 
 
 ROOT = Path(__file__).resolve().parent
-DATABASE = Path(os.getenv("ILFA_DATABASE", ROOT.parents[1] / "work/ilfa.duckdb"))
+DATABASE = Path(os.getenv("ILFA_DATABASE", ROOT / "data/ilfa.duckdb"))
 ACCENT = "#6846df"
 INK = "#241941"
 MONTHS = "янв фев мар апр май июн июл авг сен окт ноя дек".split()
@@ -109,12 +109,14 @@ app.layout = html.Div([
                 field("Порог ценности, ₽", dcc.Input(id="value", type="number", min=0,
                                                       step=1000, value=50000, debounce=True)),
             ], className="filters"),
+            graph("segment-chart"),
             html.P(id="patient-count", className="muted"),
             table("patient-table", [("Пациент", "patient"), ("Последний визит", "last"),
                                     ("Визиты", "visits"), ("Сумма услуг, ₽", "total"),
                                     ("Сегмент", "segment")]),
             html.Div(id="patient-detail", className="detail", tabIndex=0),
-        ]), f"Весь архив. Давность визита считается на {date(LAST)}. Нажмите на строку, чтобы открыть карточку.",
+        ]), f"Весь архив. Давность считается на {date(LAST)}. Выберите сегмент на графике "
+              "или нажмите на строку таблицы, чтобы открыть карточку.",
               "patients"),
         panel("Популярные услуги", html.Div([
             field("Ранжирование", dcc.Dropdown(id="ranking", options=[
@@ -123,7 +125,10 @@ app.layout = html.Div([
             table("service-table", [("Наименование", "service"), ("Количество", "quantity"),
                                     ("Сумма услуг, ₽", "amount")], 10),
         ], className="services"), "Десять позиций за период, выбранный в обзоре.", "services"),
-        panel("Качество данных", html.Div(id="quality-metrics", className="metrics quality"),
+        panel("Качество данных", html.Div([
+            html.Div(id="quality-metrics", className="metrics quality"),
+            html.Div(id="import-issues", className="issue-summary"),
+        ]),
               "Полный архив карточек визитов.", "quality"),
     ], className="workspace"),
 ])
@@ -197,6 +202,7 @@ def overview(start, end, ranking):
 @app.callback(
     Output("patient-table", "data"), Output("patient-table", "page_current"),
     Output("patient-table", "active_cell"), Output("patient-count", "children"),
+    Output("segment-chart", "figure"),
     Input("search", "value"), Input("segment", "value"), Input("days", "value"), Input("value", "value"),
 )
 def patients(search, segment, days, value):
@@ -224,13 +230,34 @@ def patients(search, segment, days, value):
         FROM profiles ORDER BY last_visit_date DESC, patient_id
     """, (LAST, days, 50000 if value is None else max(value, 0)))
     term = (search or "").strip().casefold()
+    segment_counts = dict.fromkeys(SEGMENTS, 0)
+    for _, _, _, _, _, label in rows:
+        segment_counts[label] += 1
+    chart = figure()
+    chart.add_bar(
+        x=list(segment_counts.values()), y=list(segment_counts), orientation="h",
+        marker_color=[ACCENT if not segment or label == segment else "#d7cbfa" for label in SEGMENTS],
+        hovertemplate="%{y}<br>%{x} пациентов<extra></extra>",
+    )
+    chart.update_layout(height=245, margin={"t": 8, "r": 16, "b": 32, "l": 12})
+    chart.update_yaxes(autorange="reversed", automargin=True)
+    chart.update_xaxes(gridcolor="#eeeaf6", rangemode="tozero")
     records = [
         {"id": identifier, "patient": name, "last": last.isoformat(), "visits": visits,
          "total": float(total), "segment": label}
         for identifier, name, last, visits, total, label in rows
         if (not segment or label == segment) and (term in name.casefold() or term in identifier)
     ]
-    return records, 0, None, f"Найдено пациентов: {number(len(records))}"
+    return records, 0, None, f"Найдено пациентов: {number(len(records))}", chart
+
+
+@app.callback(Output("segment", "value"), Input("segment-chart", "clickData"), prevent_initial_call=True)
+def select_segment(click):
+    if click and click.get("points"):
+        label = click["points"][0].get("y")
+        if label in SEGMENTS:
+            return label
+    return None
 
 
 @app.callback(Output("patient-detail", "children"), Input("patient-table", "active_cell"))
@@ -264,16 +291,25 @@ def patient_detail(cell):
           for (visit_id, visit_date), items in history.items()]]
 
 
-@app.callback(Output("quality-metrics", "children"), Input("period", "start_date"))
+@app.callback(Output("quality-metrics", "children"), Output("import-issues", "children"),
+              Input("period", "start_date"))
 def quality(_):
     missing_gender, missing_comments, no_services = query("""
         SELECT COUNT(*) FILTER (WHERE gender IS NULL), COUNT(*) FILTER (WHERE comment IS NULL),
                COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM services s WHERE s.visit_id = v.visit_id))
         FROM visits v
     """)[0]
-    warning_count = query("SELECT COUNT(*) FROM import_issues WHERE severity = 'warning'")[0][0]
-    return [pill("Без строк услуг", number(no_services)), pill("Без указания пола", number(missing_gender)),
-            pill("Без комментария", number(missing_comments)), pill("Предупреждения импорта", number(warning_count))]
+    issues = query("SELECT severity, code, COUNT(*) FROM import_issues GROUP BY 1, 2 ORDER BY 1, 2")
+    warning_count = sum(count for severity, _, count in issues if severity == "warning")
+    error_count = sum(count for severity, _, count in issues if severity == "error")
+    metrics = [pill("Без строк услуг", number(no_services)), pill("Без указания пола", number(missing_gender)),
+               pill("Ошибки импорта", number(error_count)), pill("Предупреждения", number(warning_count))]
+    issue_titles = {"unnamed_zero_amount_line": "Строка без услуги с нулевой суммой",
+                    "duplicate_visit": "Повторная карточка", "conflicting_visit_id": "Конфликт номера визита",
+                    "unreadable_file": "Файл не удалось прочитать"}
+    summary = [html.Li(f"Визиты без комментария · {number(missing_comments)}")]
+    summary.extend(html.Li(f"{issue_titles.get(code, code)} · {number(count)}") for _, code, count in issues)
+    return metrics, html.Details([html.Summary("Подробности проверки"), html.Ul(summary)])
 
 
 if __name__ == "__main__":

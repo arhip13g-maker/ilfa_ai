@@ -1,17 +1,16 @@
-"""Build a new DuckDB snapshot from the clinic's RAR archive."""
+"""Build a DuckDB snapshot from a folder of XLS files or an archive."""
 
 import argparse
 import hashlib
 import json
 import re
 import unicodedata
-from datetime import date, datetime
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
 import duckdb
-import libarchive
 import xlrd
 
 
@@ -147,23 +146,44 @@ def parse_visit(data, source):
     return (identifier, surname, name, gender), visit, services, issues
 
 
-def read_archive(archive):
+def visit_files(source):
+    if source.is_dir():
+        for path in sorted(source.rglob("*")):
+            if (path.is_symlink() or not path.is_file() or path.suffix.lower() != ".xls"
+                    or path.name.startswith("~$")):
+                continue
+            relative = path.relative_to(source).as_posix()
+            try:
+                data = path.read_bytes()
+            except OSError:
+                data = None
+            yield relative, data
+        return
+
+    # libarchive is only needed when reading a packed archive.
+    import libarchive
+
+    with libarchive.file_reader(str(source)) as entries:
+        for entry in entries:
+            if entry.isfile and entry.pathname.casefold().endswith(".xls"):
+                yield entry.pathname, b"".join(entry.get_blocks())
+
+
+def read_source(source):
     candidates = {}
     issues = []
     files = 0
-    with libarchive.file_reader(str(archive)) as entries:
-        for entry in entries:
-            source = entry.pathname
-            if not entry.isfile or not source.casefold().endswith(".xls"):
-                continue
-            files += 1
-            data = b"".join(entry.get_blocks())
-            try:
-                record = parse_visit(data, source)
-            except (ValueError, KeyError, IndexError, InvalidOperation, xlrd.XLRDError) as error:
-                issues.append((source, None, "error", type(error).__name__))
-                continue
-            candidates.setdefault(record[1][0], []).append(record)
+    for filename, data in visit_files(source):
+        files += 1
+        if data is None:
+            issues.append((filename, None, "error", "unreadable_file"))
+            continue
+        try:
+            record = parse_visit(data, filename)
+        except (ValueError, KeyError, IndexError, InvalidOperation, xlrd.XLRDError) as error:
+            issues.append((filename, None, "error", type(error).__name__))
+            continue
+        candidates.setdefault(record[1][0], []).append(record)
 
     patients, visits, services = {}, [], []
     for _, records in sorted(candidates.items()):
@@ -192,10 +212,15 @@ def read_archive(archive):
     return files, profiles, visits, services, issues
 
 
-def build(archive, destination):
-    files, patients, visits, services, issues = read_archive(archive)
+def build(source, destination):
+    if destination.exists():
+        raise FileExistsError(f"База уже существует: {destination}")
+    if not source.exists():
+        raise FileNotFoundError(f"Источник не найден: {source}")
+    files, patients, visits, services, issues = read_source(source)
     if not visits:
-        raise ValueError("No valid visits in archive")
+        raise ValueError(f"Нет корректных карточек визитов. Найдено файлов .xls: {files}, ошибок: {len(issues)}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as temporary:
         staging = Path(temporary) / destination.name
         with duckdb.connect(str(staging)) as db:
@@ -211,15 +236,17 @@ def build(archive, destination):
             db.execute("COMMIT")
         # Publish only a finished database, and refuse to replace an existing one.
         destination.hardlink_to(staging)
-    print(f".xls files: {files}, patients: {len(patients)}, "
-          f"visits: {len(visits)}, service lines: {len(services)}, issues: {len(issues)}")
+    errors = sum(severity == "error" for _, _, severity, _ in issues)
+    print(f"Файлы .xls: {files} | Пациенты: {len(patients)} | Визиты: {len(visits)} | "
+          f"Строки услуг: {len(services)} | Ошибки: {errors} | Предупреждения: {len(issues) - errors}", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", type=Path)
+    parser.add_argument("source", type=Path, help="папка с .xls или архив")
     parser.add_argument("database", type=Path)
     args = parser.parse_args()
-    if args.database.exists():
-        parser.error("destination database already exists")
-    build(args.archive, args.database)
+    try:
+        build(args.source, args.database)
+    except (FileNotFoundError, FileExistsError, ValueError) as error:
+        parser.error(str(error))
