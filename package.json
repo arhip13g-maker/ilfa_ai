@@ -1,0 +1,7 @@
+{
+  "name": "ilfa-dashboard",
+  "private": true,
+  "scripts": {
+    "dev": "PYTHONPATH=/workspace/work/deps:/workspace/work/ilfa-ui python app.py"
+  }
+}
